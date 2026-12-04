@@ -23,6 +23,7 @@ import hashlib
 import logging
 import math
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -728,6 +729,8 @@ class _AlarmChannelState:
     candidate_ms: int = 0
     candidate_active_ms: int = 0
     candidate_gap: int = 0
+    candidate_gap_steps: list[int] = field(default_factory=list)
+    candidate_history: deque[tuple[int, bool, float]] = field(default_factory=deque)
     candidate_windows: int = 0
     candidate_peak_rms: float = 0.0
     candidate_ready: bool = False
@@ -740,6 +743,8 @@ class _AlarmChannelState:
         self.candidate_ms = 0
         self.candidate_active_ms = 0
         self.candidate_gap = 0
+        self.candidate_gap_steps.clear()
+        self.candidate_history.clear()
         self.candidate_windows = 0
         self.candidate_peak_rms = 0.0
         self.candidate_ready = False
@@ -852,12 +857,37 @@ class AudioEventTracker:
                 return "none"
             if rule.min_duration_ms > 0:
                 if effective_score >= rule.threshold:
+                    if st.candidate_gap_steps:
+                        for gap_ms in st.candidate_gap_steps:
+                            st.candidate_history.append((gap_ms, False, 0.0))
+                        st.candidate_gap_steps.clear()
+                    st.candidate_history.append((step_ms, True, rms))
                     st.candidate_ms += step_ms + st.candidate_gap
                     st.candidate_active_ms += step_ms
                     st.candidate_gap = 0
-                    st.candidate_peak_rms = max(st.candidate_peak_rms, rms)
+                    popped = False
+                    while (
+                        st.candidate_history
+                        and st.candidate_ms - st.candidate_history[0][0] >= rule.min_duration_ms
+                    ):
+                        old_ms, old_hit, _ = st.candidate_history.popleft()
+                        st.candidate_ms -= old_ms
+                        if old_hit:
+                            st.candidate_active_ms -= old_ms
+                            popped = True
+                    while st.candidate_history and not st.candidate_history[0][1]:
+                        old_ms, _, _ = st.candidate_history.popleft()
+                        st.candidate_ms -= old_ms
+                    if popped:
+                        st.candidate_peak_rms = max(
+                            (frame_rms for _, is_hit, frame_rms in st.candidate_history if is_hit),
+                            default=rms,
+                        )
+                    else:
+                        st.candidate_peak_rms = max(st.candidate_peak_rms, rms)
                 elif st.candidate_ms > 0:
                     st.candidate_gap += step_ms
+                    st.candidate_gap_steps.append(step_ms)
                     if st.candidate_gap > rule.candidate_gap_ms:
                         st.reset_candidate()
                 if (

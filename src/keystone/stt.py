@@ -540,13 +540,15 @@ def _compression_ratio(text: str) -> float:
     return len(raw) / max(1, len(zlib.compress(raw)))
 
 
-def _is_repetitive_window(segments: list[SttSegment], uncertain: bool) -> bool:
+def _is_repetitive_window(
+    segments: list[SttSegment], uncertain: bool, *, check_compression: bool = True
+) -> bool:
     text_all = " ".join(s.text.strip() for s in segments if s.text.strip())
     if not text_all:
         return False
-    return _compression_ratio(text_all) > COMPRESSION_RATIO_THRESHOLD or (
-        len(segments) > 1 and _hallucinated_text(text_all, uncertain)
-    )
+    if check_compression and _compression_ratio(text_all) > COMPRESSION_RATIO_THRESHOLD:
+        return True
+    return len(segments) > 1 and _hallucinated_text(text_all, uncertain)
 
 
 def _log_softmax(x: np.ndarray) -> np.ndarray:
@@ -1098,8 +1100,10 @@ def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
         return []
     raw_segments = data.get("segments")
     if isinstance(raw_segments, list) and raw_segments:
-        out: list[SttSegment] = []
-        any_uncertain = False
+        # Group by 30 s Whisper decoding window so ordinary vocabulary reuse across a long
+        # conversation does not trip the per-window compression-ratio threshold.
+        window_ms = CHUNK_SECONDS * 1000
+        by_window: dict[int, list[tuple[SttSegment, bool, bool]]] = {}
         for seg in raw_segments:
             if not isinstance(seg, dict):
                 continue
@@ -1127,14 +1131,25 @@ def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
                 continue
             if _hallucinated_text(text, uncertain):
                 continue
-            any_uncertain = any_uncertain or uncertain
-            out.append(SttSegment(int(round(start * 1000)), int(round(end * 1000)), text))
-        return [] if _is_repetitive_window(out, any_uncertain) else out
+            item = SttSegment(int(round(start * 1000)), int(round(end * 1000)), text)
+            win_idx = max(0, item.start_ms) // window_ms
+            by_window.setdefault(win_idx, []).append((item, uncertain, comp_ratio is not None))
+        out: list[SttSegment] = []
+        for win_idx in sorted(by_window):
+            entries = by_window[win_idx]
+            win_segs = [item for item, _, _ in entries]
+            win_uncertain = any(flag for _, flag, _ in entries)
+            has_server_ratio = all(has_ratio for _, _, has_ratio in entries)
+            if not _is_repetitive_window(
+                win_segs, win_uncertain, check_compression=not has_server_ratio
+            ):
+                out.extend(win_segs)
+        return out
     if isinstance(data.get("text"), str) and data["text"].strip():
         text = data["text"]
-        if (
-            not _hallucinated_text(text, False)
-            and _compression_ratio(text) <= COMPRESSION_RATIO_THRESHOLD
+        within_single_window = duration_s <= CHUNK_SECONDS
+        if not _hallucinated_text(text, False) and (
+            not within_single_window or _compression_ratio(text) <= COMPRESSION_RATIO_THRESHOLD
         ):
             return [SttSegment(0, int(round(duration_s * 1000)), text)]
     return []

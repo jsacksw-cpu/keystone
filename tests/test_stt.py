@@ -700,6 +700,51 @@ def test_parse_openai_segments():
     }
     assert parse_openai_segments(repetitive, 3.0) == []
 
+    # Long multi-window conversation with ordinary domain-vocabulary reuse across 108 s must NOT
+    # be rejected by whole-clip compression ratio (both with and without server compression_ratio).
+    base_sentences = [
+        "Leaving the delivery package on the front porch bench by the front door.",
+        "The delivery truck is parked near the front gate along the side driveway.",
+        "Please ring the front door bell if the delivery package needs a signature.",
+        "Stacking the heavy delivery box beside the porch railing out of the rain.",
+        "Checking the delivery label for the front porch drop near the driveway gate.",
+        "Bringing the next delivery box up the front porch steps from the truck.",
+    ]
+    delivery_sentences = [
+        f"{s[:-1]} for order number {100 + i}." for i, s in enumerate(base_sentences * 3)
+    ]
+    assert stt_mod._compression_ratio(" ".join(delivery_sentences)) > stt_mod.COMPRESSION_RATIO_THRESHOLD
+    for include_ratio in (True, False):
+        long_conv = {
+            "text": " ".join(delivery_sentences),
+            "segments": [
+                {
+                    "start": i * 6.0,
+                    "end": (i + 1) * 6.0,
+                    "text": text,
+                    "avg_logprob": -0.25,
+                    "no_speech_prob": 0.01,
+                    **({"compression_ratio": 1.02} if include_ratio else {}),
+                }
+                for i, text in enumerate(delivery_sentences)
+            ],
+        }
+        assert len(parse_openai_segments(long_conv, 108.0)) == 18
+
+    # A repetition loop inside one 30 s window drops only that window, keeping valid later speech
+    mixed_windows = {
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "Please wait."},
+            {"start": 2.0, "end": 4.0, "text": "Please wait."},
+            {"start": 4.0, "end": 6.0, "text": "Please wait."},
+            {"start": 6.0, "end": 8.0, "text": "Please wait."},
+            {"start": 32.0, "end": 34.5, "text": "Leave it at the porch."},
+        ]
+    }
+    assert parse_openai_segments(mixed_windows, 40.0) == [
+        SttSegment(32_000, 34_500, "Leave it at the porch.")
+    ]
+
 
 async def test_openai_compatible_backend_posts_wav(tmp_path):
     received: dict = {}

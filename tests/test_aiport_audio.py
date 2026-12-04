@@ -2473,13 +2473,18 @@ def test_score_yamnet_speech_separates_human_speech_from_birds_and_animals():
 
 def test_tracker_rejects_sparse_intermittent_blips_via_duty_cycle():
     # Sparse 32 ms blips spaced 224 ms apart (within candidate_gap_ms=250) must never cheat
-    # min_speech_ms=600 via gap credit, even if they repeat indefinitely.
+    # min_speech_ms=600 via gap credit, even if they repeat indefinitely — and must not build
+    # up an unbounded deficit that delays genuine speech immediately afterward.
     f = _Feeder(_tracker())
     events: list[dict[str, Any]] = []
-    for _ in range(12):
+    for _ in range(120):
         events += f.feed(0.85, FRAME_MS)
         events += f.feed(0.10, 7 * FRAME_MS)  # 224 ms gap <= 250 ms
     assert events == [] and not f.tracker.active
+
+    # Uninterrupted speech right after 120 intermittent blips must enter within min_speech_ms (608 ms)
+    enter = f.feed(0.90, 19 * FRAME_MS)
+    assert [e["alrmSpeak"] for e in enter] == ["enter"]
 
     # Natural speech with brief 64 ms stop-consonant dips (>= 50% voiced frames) still enters cleanly
     f2 = _Feeder(_tracker())
