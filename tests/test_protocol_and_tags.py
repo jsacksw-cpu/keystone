@@ -495,7 +495,7 @@ async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
         client_ssl_context=None,  # type: ignore[arg-type]
         media_fingerprint="0" * 64,
     )
-    worker._export_retry_delays = (0.0, 0.01, 0.02)
+    worker._media_retry_delays = (0.0, 0.01, 0.02)
     worker._session = aiohttp.ClientSession()
     try:
         url = f"http://127.0.0.1:{port}/internal/aiprocessors/video/export"

@@ -1072,6 +1072,11 @@ class AiPortService:
     ) -> int:
         ws = self._ws
         if ws is None or ws.closed:
+            if response_expected:
+                LOG.warning(
+                    "Dropping avclient %s (response expected): transport is not connected",
+                    function_name,
+                )
             return 0
         mid = self._next_msg_id()
         wall_s = (int(time.time() * 1000) + self._clock_offset_ms) / 1000.0
@@ -1091,7 +1096,14 @@ class AiPortService:
         try:
             await ws.send_str(json.dumps(frame, separators=(",", ":")))
         except (aiohttp.ClientError, ConnectionError, RuntimeError) as exc:
-            LOG.debug("Skipping avclient send %s on closing transport: %s", function_name, exc)
+            if response_expected:
+                LOG.warning(
+                    "Dropping avclient %s (response expected) on closing transport: %s",
+                    function_name,
+                    exc,
+                )
+            else:
+                LOG.debug("Skipping avclient send %s on closing transport: %s", function_name, exc)
             return 0
         return mid
 
@@ -1178,6 +1190,8 @@ class AiPortService:
                 if handlers:
                     await asyncio.gather(*handlers, return_exceptions=True)
                 self._ws = None
+                # Unanswered time syncs belong to the dead socket; drop them.
+                self._pending_time_sync.clear()
                 self.connected = False
                 self.authenticated = False
 

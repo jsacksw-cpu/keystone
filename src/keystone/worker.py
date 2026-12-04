@@ -282,6 +282,14 @@ class MediaFetchError(RuntimeError):
         self.status = status
 
 
+class CallbackError(RuntimeError):
+    """Non-200 response from a Protect result callback, carrying the HTTP status."""
+
+    def __init__(self, label: str, status: int, text: str) -> None:
+        super().__init__(f"{label} callback HTTP {status}: {text}")
+        self.status = status
+
+
 def _attr_value(raw: Any) -> str | None:
     """Pull a string label from a Protect attribute value ("red" or {"val": "red", ...})."""
     if isinstance(raw, str):
@@ -436,6 +444,13 @@ class _QueuedJob:
     res_url: str = field(compare=False)
     admitted_at: float = field(compare=False)
     deadline: float = field(compare=False)
+    attempts: int = field(compare=False, default=0)
+
+
+# Transport-level failures that justify one more attempt while the deadline allows.
+_TRANSIENT_ERRORS = (aiohttp.ClientError, TimeoutError, MediaFetchError)
+# Everything a Protect callback can legitimately fail with (vs. a bug raising RuntimeError).
+_CALLBACK_ERRORS = (*_TRANSIENT_ERRORS, CallbackError)
 
 
 class _LiveJobQueue(asyncio.PriorityQueue[_QueuedJob]):
@@ -1191,7 +1206,7 @@ class WorkerService:
         self._session: aiohttp.ClientSession | None = None
         self._vlm_sem = asyncio.Semaphore(max(1, config.vision.max_concurrency))
         self._verify_vectors: dict[str, list[float]] | None = None
-        self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
+        self._media_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
 
         self.active = 0
         self.completed = 0
@@ -2822,10 +2837,19 @@ class WorkerService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                cam_id, evt_id = _job_camera_event(job.payload)
+                if self._requeue_caption(job, exc, is_retro=is_retro):
+                    LOG.warning(
+                        "Job %s hit a transient error (camera=%s event=%s); re-queued once: %s",
+                        job.operation,
+                        cam_id,
+                        evt_id,
+                        _format_exc(exc),
+                    )
+                    continue
                 self.failed += 1
                 if category == "stt":
                     self.stt_failed += 1
-                cam_id, evt_id = _job_camera_event(job.payload)
                 self._record_job_failure(job.operation, cam_id, _format_exc(exc))
                 LOG.warning(
                     "Job %s failed (camera=%s event=%s): %s",
@@ -2862,6 +2886,25 @@ class WorkerService:
                     self.live_active -= 1
                     self._queue.task_done()
 
+    def _requeue_caption(self, job: _QueuedJob, exc: BaseException, *, is_retro: bool) -> bool:
+        """Put a live event caption back on the queue once after a transient failure.
+
+        Only transport errors qualify, the Protect deadline must still allow a
+        second run, and the queue must have room. Returns True when re-queued.
+        """
+        if is_retro or job.operation not in _EVENT_CAPTIONS or job.attempts >= 1:
+            return False
+        if not isinstance(exc, _TRANSIENT_ERRORS):
+            return False
+        if job.deadline - time.monotonic() <= 1.0 or self._queue.full():
+            return False
+        job.attempts += 1
+        self._queue.put_nowait(job)
+        self._live_queue_empty.clear()
+        self._op_counts[job.operation] += 1
+        self._queued_by_category[_job_category(job.operation)] += 1
+        return True
+
     async def _fetch_bytes(self, url: str) -> bytes:
         data, _ = await self._fetch_media(url)
         return data
@@ -2870,7 +2913,9 @@ class WorkerService:
         assert self._session is not None
         path = urlsplit(url).path
         is_video_export = path == "/internal/aiprocessors/video/export"
-        delays = self._export_retry_delays if is_video_export else (0.0,)
+        # Every Protect media GET gets the same transient-failure retries; the job
+        # deadline bounds the total time spent.
+        delays = self._media_retry_delays
         last_err: Exception | None = None
         for attempt, delay in enumerate(delays, start=1):
             if delay > 0:
@@ -2891,7 +2936,7 @@ class WorkerService:
                         raise err
                     last_err = err
             except (aiohttp.ClientError, TimeoutError) as exc:
-                if not is_video_export or attempt >= len(delays):
+                if attempt >= len(delays):
                     raise
                 last_err = exc
             LOG.warning(
@@ -3047,7 +3092,7 @@ class WorkerService:
                             resp.headers.get("Content-Type"),
                             text,
                         )
-                    err = RuntimeError(f"RAM callback HTTP {resp.status}: {text}")
+                    err = CallbackError("RAM", resp.status, text)
                     if resp.status < 500 and resp.status != 429:
                         raise err
                     last_err = err
@@ -3071,7 +3116,7 @@ class WorkerService:
         try:
             async with asyncio.timeout(remaining + _LATE_CALLBACK_GRACE_S):
                 await callback
-        except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+        except _CALLBACK_ERRORS as exc:
             if time.monotonic() < job.deadline:
                 raise
             LOG.warning(
@@ -3114,7 +3159,7 @@ class WorkerService:
                             resp.headers.get("Content-Type"),
                             text,
                         )
-                    err = RuntimeError(f"JSON callback HTTP {resp.status}: {text}")
+                    err = CallbackError("JSON", resp.status, text)
                     if resp.status < 500 and resp.status != 429:
                         raise err
                     last_err = err
@@ -3163,7 +3208,7 @@ class WorkerService:
                             resp.headers.get("Content-Type"),
                             text,
                         )
-                    err = RuntimeError(f"Enhanced image callback HTTP {resp.status}: {text}")
+                    err = CallbackError("Enhanced image", resp.status, text)
                     if resp.status < 500 and resp.status != 429:
                         raise err
                     last_err = err
@@ -4453,6 +4498,11 @@ class WorkerService:
         ev_start_ms = 0
         ev_end_ms = 0
         query_cam_id = ""
+        if len(raw_urls) > 1:
+            LOG.debug(
+                "on_demand request carried %d reqUrls; only the first is summarized",
+                len(raw_urls),
+            )
         for raw_url in raw_urls[:1]:
             resolved = self._resolve_controller_url(raw_url)
             orig_query = dict(parse_qsl(urlsplit(resolved).query))

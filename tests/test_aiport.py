@@ -753,6 +753,70 @@ async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(t
     assert proc.returncode is not None
 
 
+def _aiport_service(tmp_path: Path) -> AiPortService:
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    return AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+
+
+async def test_aiport_send_msg_logs_dropped_response_expected_sends(tmp_path: Path, caplog):
+    import logging
+
+    class _ClosingWS:
+        closed = False
+
+        async def send_str(self, _data: str) -> None:
+            raise aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+
+    svc = _aiport_service(tmp_path)
+    with caplog.at_level(logging.DEBUG, logger="keystone.aiport"):
+        svc._ws = None
+        assert await svc._send_msg("ubnt_avclient_timeSync", {}, response_expected=True) == 0
+        svc._ws = _ClosingWS()  # type: ignore[assignment]
+        assert await svc._send_msg("ubnt_avclient_timeSync", {}, response_expected=True) == 0
+        assert await svc._send_msg("EventSmartDetect", {}, response_expected=False) == 0
+
+    dropped = [r for r in caplog.records if "Dropping avclient ubnt_avclient_timeSync" in r.getMessage()]
+    assert len(dropped) == 2 and all(r.levelno == logging.WARNING for r in dropped)
+    [skipped] = [r for r in caplog.records if "Skipping avclient send EventSmartDetect" in r.getMessage()]
+    assert skipped.levelno == logging.DEBUG
+
+
+async def test_aiport_connect_once_clears_pending_time_sync(tmp_path: Path):
+    class _DeadWS:
+        closed = False
+        protocol = "secure_transfer"
+        close_code = 1006
+
+        async def send_str(self, _data: str) -> None:
+            return None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise ConnectionError("socket reset")
+
+    class _Connect:
+        def __init__(self, ws):
+            self._ws = ws
+
+        async def __aenter__(self):
+            return self._ws
+
+        async def __aexit__(self, *exc):
+            return False
+
+    svc = _aiport_service(tmp_path)
+    svc._session = SimpleNamespace(ws_connect=lambda *a, **k: _Connect(_DeadWS()))  # type: ignore[assignment]
+    svc._pending_time_sync[7] = 1_700_000_000_000  # left over from a previous socket
+    with pytest.raises(ConnectionError):
+        await svc._connect_once()
+    assert svc._pending_time_sync == {}
+    assert svc._ws is None and not svc.connected
+
+
 def test_rewrite_metadata_stream_name_handles_arbitrary_lengths():
     import struct
 

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 
 from keystone.config import Config
@@ -12,7 +13,7 @@ from keystone.history_query import HistoryQuery, query_history
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
-from keystone.worker import WorkerService
+from keystone.worker import CallbackError, MediaFetchError, WorkerService
 
 VECTOR = [1.0] + [0.0] * 767
 
@@ -633,7 +634,7 @@ async def test_caption_burst_shares_one_vision_slot(worker, worker_clock, retain
 async def test_expired_caption_survives_callback_rejection(worker, ram_type, tmp_path):
     with closing(HistoryStore(tmp_path / "history.sqlite")) as history:
         worker.history = history
-        worker._post_ram_callback.side_effect = RuntimeError("RAM callback HTTP 410")
+        worker._post_ram_callback.side_effect = CallbackError("RAM", 410, "gone")
         await worker.submit(caption_request("late", ram_type))
         worker._queue._queue[0].deadline = time.monotonic() - 1
         async with running(worker):
@@ -649,9 +650,146 @@ async def test_expired_caption_survives_callback_rejection(worker, ram_type, tmp
 
 
 async def test_on_time_caption_callback_failure_surfaces(worker):
-    worker._post_ram_callback.side_effect = RuntimeError("RAM callback HTTP 401")
+    worker._post_ram_callback.side_effect = CallbackError("RAM", 401, "nope")
     with pytest.raises(RuntimeError, match="HTTP 401"):
         await execute(worker, "recognizeKeyFrames", caption_request("early")["payload"])
+
+
+async def test_expired_caption_does_not_mask_bugs_as_retention(worker):
+    # Only transport/callback failures are "retained locally" past the deadline; a
+    # RuntimeError raised by a defect must still surface as a failed job.
+    worker._post_ram_callback.side_effect = RuntimeError("unexpected None in payload")
+    await worker.submit(caption_request("late"))
+    worker._queue._queue[0].deadline = time.monotonic() - 1
+    async with running(worker):
+        await asyncio.wait_for(worker._queue.join(), 2)
+
+    assert (worker.completed, worker.failed) == (0, 1)
+    assert "unexpected None" in worker.caption_last_error
+
+
+class _FakeResponse:
+    def __init__(self, status, body=b"media"):
+        self.status = status
+        self.headers = {"Content-Type": "application/octet-stream"}
+        self._body = body
+
+    async def read(self):
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _fake_session(outcomes):
+    """A session whose GET yields each outcome in turn (exception instances are raised)."""
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    return SimpleNamespace(get=get, calls=calls)
+
+
+@pytest.mark.parametrize(
+    "path,first",
+    [
+        ("/snapshot.jpg", aiohttp.ClientConnectionError("reset")),
+        ("/snapshot.jpg", _FakeResponse(503)),
+        ("/internal/aiprocessors/video/export", _FakeResponse(404)),
+    ],
+)
+async def test_fetch_media_retries_every_media_get(worker, monkeypatch, path, first):
+    monkeypatch.setattr("keystone.worker.asyncio.sleep", AsyncMock())
+    worker._session = _fake_session([first, _FakeResponse(200, b"ok")])
+    data, _headers = await worker._fetch_media(f"https://controller.local:7444{path}")
+    assert data == b"ok"
+    assert len(worker._session.calls) == 2
+
+
+async def test_fetch_media_gives_up_after_retry_budget(worker, monkeypatch):
+    monkeypatch.setattr("keystone.worker.asyncio.sleep", AsyncMock())
+    worker._session = _fake_session([_FakeResponse(500)] * 3)
+    with pytest.raises(MediaFetchError) as info:
+        await worker._fetch_media("https://controller.local:7444/snapshot.jpg")
+    assert info.value.status == 500
+    assert len(worker._session.calls) == len(worker._media_retry_delays)
+
+
+async def test_fetch_media_does_not_retry_client_errors(worker, monkeypatch):
+    monkeypatch.setattr("keystone.worker.asyncio.sleep", AsyncMock())
+    worker._session = _fake_session([_FakeResponse(404), _FakeResponse(200)])
+    with pytest.raises(MediaFetchError):
+        await worker._fetch_media("https://controller.local:7444/snapshot.jpg")
+    assert len(worker._session.calls) == 1
+
+
+async def test_transient_caption_failure_is_requeued_once(worker):
+    worker._fetch_bytes.side_effect = [aiohttp.ClientConnectionError("blip"), b"media"]
+    async with running(worker):
+        await worker.submit(caption_request("retry-me"))
+        await asyncio.wait_for(worker._queue.join(), 2)
+
+    assert worker._fetch_bytes.await_count == 2
+    assert (worker.completed, worker.failed) == (1, 0)
+    worker._post_ram_callback.assert_awaited_once()
+
+
+async def test_transient_caption_failure_requeues_at_most_once(worker):
+    worker._fetch_bytes.side_effect = aiohttp.ClientConnectionError("down")
+    async with running(worker):
+        await worker.submit(caption_request("twice"))
+        await asyncio.wait_for(worker._queue.join(), 2)
+
+    assert worker._fetch_bytes.await_count == 2
+    assert (worker.completed, worker.failed) == (0, 1)
+    assert "down" in worker.caption_last_error
+
+
+async def test_non_transient_caption_failure_is_not_requeued(worker):
+    worker._fetch_bytes.side_effect = ValueError("malformed payload")
+    async with running(worker):
+        await worker.submit(caption_request("bug"))
+        await asyncio.wait_for(worker._queue.join(), 2)
+
+    assert worker._fetch_bytes.await_count == 1
+    assert (worker.completed, worker.failed) == (0, 1)
+
+
+async def test_expired_caption_is_not_requeued(worker):
+    worker._fetch_bytes.side_effect = aiohttp.ClientConnectionError("blip")
+    worker.config.vision.process_past_deadline = True
+    await worker.submit(caption_request("stale"))
+    worker._queue._queue[0].deadline = time.monotonic() - 1
+    async with running(worker):
+        await asyncio.wait_for(worker._queue.join(), 2)
+
+    assert worker._fetch_bytes.await_count == 1
+    assert (worker.completed, worker.failed) == (0, 1)
+
+
+async def test_on_demand_logs_truncated_req_urls(worker, caplog):
+    import logging
+
+    with caplog.at_level(logging.DEBUG, logger="keystone.worker"):
+        await execute(
+            worker,
+            "RequestAI",
+            {
+                "targetUri": ":7968/on_demand_inference",
+                "resUrl": "/result",
+                "payload": {"event": "multi", "reqUrls": ["/export?camera=a", "/export?camera=b"]},
+            },
+        )
+    assert worker._fetch_bytes.await_count == 1
+    assert any("2 reqUrls" in r.getMessage() for r in caplog.records)
 
 
 async def test_expired_on_demand_summary_keeps_its_deadline(worker):

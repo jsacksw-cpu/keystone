@@ -919,7 +919,7 @@ class _MockProtectMedia:
 
 
 async def _run_one_job(worker: WorkerService, body: dict) -> None:
-    worker._export_retry_delays = (0.0, 0.01, 0.02)
+    worker._media_retry_delays = (0.0, 0.01, 0.02)
     worker._session = aiohttp.ClientSession()
     loop_task = asyncio.create_task(worker._worker_loop())
     try:

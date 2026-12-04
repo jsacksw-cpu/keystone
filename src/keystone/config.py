@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import secrets
 import socket
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,10 @@ from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
 from .peer_networks import normalize_trusted_peers
 
+LOG = logging.getLogger(__name__)
+
+VISION_PROVIDERS = frozenset({"ollama", "openai", "openai-compatible", "anthropic", "disabled"})
+
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
     """Best-effort detection of the LAN IPv4 address used to reach the controller."""
@@ -23,7 +28,15 @@ def detect_local_ip(target_host: str = "192.168.1.1") -> str:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect((target_host, 7442))
             return sock.getsockname()[0]
-    except OSError:
+    except OSError as exc:
+        LOG.warning(
+            "Could not determine the LAN IP toward controller %s (%s); falling back to "
+            "127.0.0.1. Protect adoption and streaming will fail unless device.advertise_ip "
+            "(%s) is set explicitly.",
+            target_host,
+            exc,
+            env_var("DEVICE_ADVERTISE_IP"),
+        )
         return "127.0.0.1"
 
 
@@ -78,7 +91,7 @@ class DeviceConfig:
     discovery_port: int = 10001
     discovery_controller_port: int = 0  # Optional cross-VLAN Protect UDP discovery port (from ss -ulpn)
     username: str = "ubnt"
-    password: str = "ubnt"  # Factory enrollment password; Protect rotates on adoption
+    password: str = field(default="ubnt", repr=False)  # Factory enrollment password; Protect rotates on adoption
     sync_postgres_password: bool = False  # Sync rotated password to local PG 'unifi-protect' role
     psql_path: str = ""  # Optional override for the PostgreSQL client executable
     postgres_admin_url: str = ""  # Optional libpq DSN for psql sync (e.g. Docker Compose pgvector)
@@ -89,7 +102,7 @@ class VisionConfig:
     provider: str = "ollama"  # "ollama", "openai", "openai-compatible", "anthropic", "disabled"
     base_url: str = "http://127.0.0.1:11434"
     model: str = "qwen3.5:9b"
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     keep_alive: str = "30m"
     timeout_seconds: float = 75.0
     max_tokens: int = 220
@@ -249,7 +262,7 @@ class SttConfig:
     language: str = ""  # "" / "auto" = detect per 30 s window, or an ISO code such as "en"
     threads: int = 2
     base_url: str = ""  # openai backend, e.g. http://127.0.0.1:8000/v1
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     timeout_seconds: float = 90.0
     max_audio_seconds: float = 120.0
 
@@ -280,7 +293,7 @@ class NotifierConfig:
     mqtt_host: str = ""
     mqtt_port: int = 1883
     mqtt_username: str = ""
-    mqtt_password: str = ""
+    mqtt_password: str = field(default="", repr=False)
     mqtt_topic_prefix: str = "keystone"
 
 
@@ -311,7 +324,7 @@ class AiPortConfig:
     mgmt_port: int = 443
     mgmt_use_tls: bool = True
     username: str = "ubnt"
-    password: str = "ubnt"
+    password: str = field(default="ubnt", repr=False)
     detector_variant: str = "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
     detector_model_dir: str = ""  # Defaults to <state_dir>/models/yolox
     detector_auto_download: bool = True
@@ -718,6 +731,12 @@ class Config:
             self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
+        self.vision.provider = str(self.vision.provider or "").strip().lower()
+        if self.vision.provider not in VISION_PROVIDERS:
+            raise ValueError(
+                f"vision.provider must be one of {sorted(VISION_PROVIDERS)} "
+                f"(got {self.vision.provider!r})"
+            )
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
         self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
@@ -739,8 +758,23 @@ class Config:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
 
 
-def _as_bool(val: str) -> bool:
-    return val.strip().lower() in {"1", "true", "yes", "on"}
+_TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y"})
+_FALSE_STRINGS = frozenset({"0", "false", "no", "off", "n", ""})
+
+
+def _as_bool(val: str | bool) -> bool:
+    """Parse a boolean setting, rejecting anything that is not a canonical true/false spelling."""
+    if isinstance(val, bool):
+        return val
+    text = str(val).strip().lower()
+    if text in _TRUE_STRINGS:
+        return True
+    if text in _FALSE_STRINGS:
+        return False
+    raise ValueError(
+        f"Invalid boolean {val!r}: expected one of "
+        f"{sorted(_TRUE_STRINGS - {''})} or {sorted(_FALSE_STRINGS - {''})}"
+    )
 
 
 def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
@@ -771,20 +805,48 @@ def _parse_vehicles(raw: dict[str, Any]) -> dict[str, str]:
     return parsed
 
 
-def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
+def _merge_dict(
+    obj: Any,
+    data: dict[str, Any],
+    *,
+    prefix: str = "",
+    unknown: list[str] | None = None,
+) -> list[str]:
+    """Overlay ``data`` onto the config dataclass ``obj``.
+
+    Returns the dotted paths of keys that do not exist on the schema (they are skipped).
+    An explicit ``null`` resets a leaf to its dataclass default.
+    """
+    if unknown is None:
+        unknown = []
+    fields = getattr(type(obj), "__dataclass_fields__", {})
     for key, value in data.items():
-        if hasattr(obj, key) and value is not None:
-            current = getattr(obj, key)
-            if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
-                setattr(obj, key, _parse_cameras(value))
-            elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
-                setattr(obj, key, _parse_vehicles(value))
-            elif isinstance(current, Path):
-                setattr(obj, key, Path(value))
-            elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
-                _merge_dict(current, value)
-            else:
-                setattr(obj, key, value)
+        dotted = f"{prefix}{key}"
+        if key not in fields:
+            unknown.append(dotted)
+            continue
+        current = getattr(obj, key)
+        if value is None:
+            if hasattr(current, "__dataclass_fields__"):
+                unknown.append(dotted)  # a whole section cannot be nulled
+                continue
+            spec = fields[key]
+            setattr(
+                obj,
+                key,
+                spec.default if spec.default_factory is MISSING else spec.default_factory(),
+            )
+        elif isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
+            setattr(obj, key, _parse_cameras(value))
+        elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
+            setattr(obj, key, _parse_vehicles(value))
+        elif isinstance(current, Path):
+            setattr(obj, key, Path(value))
+        elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
+            _merge_dict(current, value, prefix=f"{dotted}.", unknown=unknown)
+        else:
+            setattr(obj, key, value)
+    return unknown
 
 
 def load_config(config_path: str | Path | None = None, *, use_env: bool = True) -> Config:
@@ -801,7 +863,14 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         vision = raw.get("vision")
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
-        _merge_dict(cfg, raw)
+        unknown = _merge_dict(cfg, raw)
+        if unknown:
+            LOG.warning(
+                "Ignoring %d unknown config key(s) in %s: %s",
+                len(unknown),
+                path,
+                ", ".join(unknown),
+            )
 
     if not use_env:
         return cfg.resolve_defaults()
@@ -811,6 +880,9 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("STATE_DIR", cfg, "state_dir", Path),
         ("FFMPEG_PATH", cfg, "ffmpeg_path", str),
         ("LOG_LEVEL", cfg, "log_level", str),
+        ("MAX_QUEUE_SIZE", cfg, "max_queue_size", int),
+        ("CAPTION_WINDOW_MS", cfg, "caption_window_ms", int),
+        ("MAX_VIDEO_DURATION_MS", cfg, "max_video_duration_ms", int),
         ("CONTROLLER_HOST", cfg.controller, "host", str),
         ("CONTROLLER_TRUSTED_PEERS", cfg.controller, "trusted_peers", str),
         ("CONTROLLER_CONTROL_PORT", cfg.controller, "control_port", int),
@@ -886,6 +958,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
+        ("VISION_MAX_CONCURRENCY", cfg.vision, "max_concurrency", int),
+        ("VISION_NUM_CTX", cfg.vision, "num_ctx", int),
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
         ("VISION_CROSS_CAMERA_SECONDS", cfg.vision, "cross_camera_context_seconds", int),
         ("VISION_CROSS_CAMERA_MIN_SIMILARITY", cfg.vision, "cross_camera_min_similarity", float),
@@ -1004,8 +1078,12 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_PORT", cfg.web, "port", int),
     ]
     for suffix, target, attr, cast in env_map:
-        raw_val = os.environ.get(env_var(suffix))
+        name = env_var(suffix)
+        raw_val = os.environ.get(name)
         if raw_val is not None and raw_val != "":
-            setattr(target, attr, cast(raw_val))
+            try:
+                setattr(target, attr, cast(raw_val))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid value for {name}={raw_val!r}: {exc}") from exc
 
     return cfg.resolve_defaults()
