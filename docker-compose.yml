@@ -1,12 +1,39 @@
+# Host port requirements (both services use network_mode: host):
+#   5432/tcp   PostgreSQL for UniFi Protect (hostssl; see docker/init-protect-ssl.sh)
+#   443/tcp    Keystone device management API, reached by the Protect controller
+#   8080/tcp   Keystone inform/adoption endpoint, reached by the Protect controller
+#   8088/tcp   Keystone status UI (binds 127.0.0.1 unless web.bind_host is changed)
+#   10001/udp  UBNT device discovery, reached by the Protect controller
+# Keep 5432 and 443/8080/10001 reachable from the controller; expose 8088 only via
+# a reverse proxy or SSH tunnel.
+
 services:
   postgres:
     # Prebuilt images come from GitHub Container Registry.
     # To build from a local checkout instead:
     #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
-    image: ghcr.io/seearms/keystone-postgres:${KEYSTONE_IMAGE_TAG:-latest}
+    #
+    # KEYSTONE_IMAGE_TAG defaults to a released version so an unattended `pull`
+    # never silently moves to a new build. Set KEYSTONE_IMAGE_TAG in .env to upgrade.
+    # For vetted deployments pin the exact content instead of a tag:
+    #   docker buildx imagetools inspect ghcr.io/seearms/keystone:0.1.5   # prints the digest
+    #   image: ghcr.io/seearms/keystone@sha256:<digest>
+    # A digest cannot be retagged, so the running image is exactly what was reviewed.
+    image: ghcr.io/seearms/keystone-postgres:${KEYSTONE_IMAGE_TAG:-0.1.5}
     container_name: keystone-postgres
     network_mode: host
     restart: unless-stopped
+    # network_mode: host puts Postgres on every host interface, so limit the
+    # listener instead of relying on pg_hba.conf alone (which still rejects
+    # everything but localhost admin and the controller's hostssl role).
+    # Protect connects to this host's LAN address, not to 127.0.0.1, so set
+    # KEYSTONE_PG_LISTEN_EXTRA to the host IP (or comma-separated IPs) the
+    # controller reaches, e.g. KEYSTONE_PG_LISTEN_EXTRA=192.0.2.20.
+    # It is appended only when set; unset means localhost only.
+    command:
+      - postgres
+      - -c
+      - listen_addresses=127.0.0.1${KEYSTONE_PG_LISTEN_EXTRA:+,${KEYSTONE_PG_LISTEN_EXTRA}}
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${KEYSTONE_PG_ADMIN_PASSWORD:?Set KEYSTONE_PG_ADMIN_PASSWORD in .env}
@@ -15,6 +42,13 @@ services:
       KEYSTONE_CONTROLLER_TRUSTED_PEERS: ${KEYSTONE_CONTROLLER_TRUSTED_PEERS:-}
     volumes:
       - ./pgdata:/var/lib/postgresql/data
+    # The host is shared; cap the database so a runaway query cannot starve
+    # Protect or Keystone. Override in .env if the host has headroom.
+    deploy:
+      resources:
+        limits:
+          cpus: ${KEYSTONE_PG_CPUS:-2}
+          memory: ${KEYSTONE_PG_MEMORY:-2g}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d unifi-protect"]
       interval: 5s
@@ -22,7 +56,7 @@ services:
       retries: 10
 
   keystone:
-    image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}
+    image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-0.1.5}
     container_name: keystone
     network_mode: host
     restart: unless-stopped
@@ -50,3 +84,23 @@ services:
       # psql reads PGPASSWORD, so the password never has to be URL-encoded.
       KEYSTONE_DEVICE_POSTGRES_ADMIN_URL: postgresql://postgres@127.0.0.1:5432/postgres
       PGPASSWORD: ${KEYSTONE_PG_ADMIN_PASSWORD:?Set KEYSTONE_PG_ADMIN_PASSWORD in .env}
+    # Model inference is the heavy consumer; the memory cap must stay above the
+    # loaded ONNX models (raise KEYSTONE_MEMORY for CUDA or large-model configs).
+    deploy:
+      resources:
+        limits:
+          cpus: ${KEYSTONE_CPUS:-4}
+          memory: ${KEYSTONE_MEMORY:-6g}
+    # Probes the status UI's JSON endpoint (web.bind_host:web.port, default
+    # 127.0.0.1:8088). If web.enabled is false in config.yaml, change
+    # KEYSTONE_WEB_PORT to match or remove this healthcheck.
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:${KEYSTONE_WEB_PORT:-8088}/api/status', timeout=5).status == 200 else 1)
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
