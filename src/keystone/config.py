@@ -176,7 +176,7 @@ class CameraContextConfig:
 @dataclass
 class EmbeddingsConfig:
     enabled: bool = True
-    backend: str = "clip"  # "clip" (CLIP ViT-L/14 ONNX, 768-dim) or "ollama" (nomic-embed-text)
+    backend: str = "clip"  # "clip" (CLIP ViT-L/14 ONNX, 768-dim) | "ollama" (nomic-embed-text) | "remote" (CLIP HTTP server)
     model_dir: str = ""  # Defaults to <state_dir>/models/clip-vit-l-14
     auto_download: bool = True
     hf_repo: str = "Xenova/clip-vit-large-patch14"
@@ -189,6 +189,11 @@ class EmbeddingsConfig:
     threads: int = 4
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "nomic-embed-text"
+    # backend "remote": CLIP ViT-L/14 served over HTTP (see remote/clip-server/).
+    # Must use the same model as the local ONNX path so vectors stay compatible.
+    remote_base_url: str = ""  # e.g. http://192.168.1.21:8092
+    remote_api_key: str = field(default="", repr=False)
+    remote_timeout_seconds: float = 30.0
     # Opt-in: lets Protect 7.3.74+ backfill Find Anything embeddings for historical events.
     retroactive_processing: bool = False
     # Max retroactive (multipleImages) jobs held at once; live jobs use a separate queue.

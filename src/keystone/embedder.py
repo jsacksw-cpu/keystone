@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
 import math
@@ -614,6 +615,97 @@ class OllamaTextEmbedder:
         self._session = None
 
 
+class RemoteClipEmbedder:
+    """CLIP ViT-L/14 embeddings served over HTTP (see ``remote/clip-server/``).
+
+    Produces the same 768-dim joint image/text space as the local ONNX path, so
+    vectors are interchangeable with :class:`ClipOnnxEmbedder` output. Offloads
+    the CPU work to a GPU host while keeping Find Anything image search intact.
+    """
+
+    model_name = CLIP_MODEL_NAME
+    dimensions = CLIP_DIM
+
+    def __init__(self, config: EmbeddingsConfig) -> None:
+        self.config = config
+        self._session: aiohttp.ClientSession | None = None
+        self.active_provider = f"remote:{config.remote_base_url}"
+
+    async def prepare(self) -> None:
+        if not self.config.remote_base_url:
+            raise RuntimeError(
+                "embeddings.remote_base_url is required when embeddings.backend is 'remote'"
+            )
+        if self._session is None or self._session.closed:
+            headers = {"User-Agent": USER_AGENT}
+            if self.config.remote_api_key:
+                headers["Authorization"] = f"Bearer {self.config.remote_api_key}"
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.config.remote_timeout_seconds),
+                headers=headers,
+            )
+
+    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        await self.prepare()
+        assert self._session is not None
+        url = f"{self.config.remote_base_url.rstrip('/')}{path}"
+        async with self._session.post(url, json=payload) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Remote CLIP {path} HTTP {resp.status}: {body[:200]}")
+            return await resp.json()
+
+    async def embed_text(self, text: str) -> list[float]:
+        data = await self._post("/embed_text", {"text": text})
+        return l2_normalize(data["embedding"], CLIP_DIM)
+
+    async def embed_texts_batch(
+        self, texts: Sequence[str], *, batch_size: int = 128
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        items = list(texts)
+        out: list[list[float]] = []
+        for start in range(0, len(items), batch_size):
+            chunk = items[start : start + batch_size]
+            data = await self._post("/embed_texts", {"texts": chunk})
+            out.extend(l2_normalize(vec, CLIP_DIM) for vec in data["embeddings"])
+        return out
+
+    async def embed_image_crops(
+        self, image_bytes: bytes, regions: list[tuple[float, float, float, float]]
+    ) -> list[list[float]]:
+        payload = {
+            "image_b64": base64.b64encode(image_bytes).decode("ascii"),
+            "regions": [list(r) for r in (regions or [(0.0, 0.0, 1.0, 1.0)])],
+        }
+        data = await self._post("/embed_image", payload)
+        return [l2_normalize(vec, CLIP_DIM) for vec in data["embeddings"]]
+
+    async def embed_images_batch(self, images: list[bytes]) -> list[list[float] | None]:
+        if not images:
+            return []
+        payload = {"images_b64": [base64.b64encode(b).decode("ascii") for b in images]}
+        data = await self._post("/embed_images", payload)
+        return [
+            l2_normalize(vec, CLIP_DIM) if vec is not None else None
+            for vec in data["embeddings"]
+        ]
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+
+CLIP_BACKENDS = ("clip", "remote")
+
+
+def clip_capable(config: EmbeddingsConfig) -> bool:
+    """True when the configured embedder serves the CLIP ViT-L/14 space."""
+    return bool(config.enabled and config.backend.lower() in CLIP_BACKENDS)
+
+
 def create_embedder(
     config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None
 ) -> Embedder:
@@ -622,4 +714,6 @@ def create_embedder(
         return ClipOnnxEmbedder(config, acceleration=acceleration)
     if backend == "ollama":
         return OllamaTextEmbedder(config)
+    if backend == "remote":
+        return RemoteClipEmbedder(config)
     raise ValueError(f"Unsupported embeddings backend: {config.backend!r}")

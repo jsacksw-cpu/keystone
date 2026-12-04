@@ -30,7 +30,7 @@ from PIL import Image
 
 from .config import Config
 from .control import CommandError, DeviceStateStore
-from .embedder import CLIP_DIM, Embedder
+from .embedder import CLIP_DIM, Embedder, clip_capable
 from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .history import MAX_THUMB_ITEMS, HistoryStore
@@ -1336,7 +1336,7 @@ class WorkerService:
             active_classes.update(
                 str(c).strip().lower() for c in trigger_objects if str(c).strip()
             )
-        clip_mode = self.config.embeddings.enabled and self.config.embeddings.backend.lower() == "clip"
+        clip_mode = clip_capable(self.config.embeddings)
         if not q_by_class and (clip_mode or not active_classes):
             return [], {}
 
@@ -1661,7 +1661,7 @@ class WorkerService:
         for obj_class, vec in queries:
             norm_class = obj_class.lower() if obj_class else None
             grouped.setdefault(norm_class, []).append(vec)
-        clip_mode = self.config.embeddings.enabled and self.config.embeddings.backend.lower() == "clip"
+        clip_mode = clip_capable(self.config.embeddings)
         if not grouped and not clip_mode and trigger_objects:
             for obj_class in trigger_objects:
                 norm_class = str(obj_class).strip().lower()
@@ -2600,10 +2600,7 @@ class WorkerService:
                 op = "describeImage"
                 budget = _PROTECT_CAPTION_BUDGET_S
             elif ram_type == "multipleImages":
-                if (
-                    not self.config.embeddings.enabled
-                    or self.config.embeddings.backend.lower() != "clip"
-                ):
+                if not clip_capable(self.config.embeddings):
                     raise ValueError("Retroactive processing requires CLIP embeddings")
                 op = "indexImages"
                 budget = _RETRO_EXEC_BUDGET_S
@@ -2629,16 +2626,15 @@ class WorkerService:
             if target == ":7968/on_demand_inference":
                 op = "on_demand"
             elif target in (":7445/segment-video", ":7445/segment-url"):
-                if not self.config.embeddings.enabled or self.config.embeddings.backend.lower() != "clip":
+                if not clip_capable(self.config.embeddings):
                     raise ValueError("Segmentation requires CLIP embeddings")
                 if not body.get("resUrl") or not (inner.get("videoUrl") or inner.get("imageUrl")):
                     raise ValueError("Segmentation requires a media URL and resUrl")
                 op = "segment"
             elif target == ":7788/v1/models/second_verifier_mlabel/inference":
                 if (
-                    not self.config.embeddings.enabled
+                    not clip_capable(self.config.embeddings)
                     or not self.config.embeddings.reverification
-                    or self.config.embeddings.backend.lower() != "clip"
                 ):
                     raise ValueError("Reverification is disabled or requires CLIP embeddings")
                 op = "reverify"
@@ -3472,7 +3468,7 @@ class WorkerService:
             for tracker, ts, region, kind, mode, conf in targets:
                 by_ts.setdefault(ts, []).append((tracker, region, kind, mode, conf))
 
-            if self.config.embeddings.backend.lower() == "clip":
+            if clip_capable(self.config.embeddings):
                 t_clip_start = time.monotonic()
                 timestamped_queries: list[tuple[int, str | None, list[float]]] = []
                 existing_by_class: Counter[str] = Counter()
@@ -3900,7 +3896,7 @@ class WorkerService:
                     frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
                 frame = frame_cache[ts]
 
-                if self.config.embeddings.backend.lower() == "clip":
+                if clip_capable(self.config.embeddings):
                     vectors = clip_vectors_by_ts[ts]
                 else:
                     text_vec = await self.embedder.embed_text(
@@ -4102,8 +4098,7 @@ class WorkerService:
         img_bytes = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
         query_embeddings: list[tuple[str | None, list[float]]] = []
         if (
-            self.config.embeddings.enabled
-            and self.config.embeddings.backend == "clip"
+            clip_capable(self.config.embeddings)
             and self.config.vision.cross_camera_context_seconds > 0
         ):
             [full_vec] = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
@@ -4544,8 +4539,7 @@ class WorkerService:
             ev_start_ms = ev_end_ms = int(target_ts)
         query_embeddings: list[tuple[str | None, list[float]]] = []
         if (
-            self.config.embeddings.enabled
-            and self.config.embeddings.backend == "clip"
+            clip_capable(self.config.embeddings)
             and self.config.vision.cross_camera_context_seconds > 0
             and self._recent_sightings
         ):

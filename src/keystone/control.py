@@ -32,6 +32,7 @@ from .auth import (
     verify_credential_sync,
 )
 from .config import Config, generate_unicast_mac, normalize_mac
+from .embedder import clip_capable
 from .homebrew import resolve_tool
 from .macos_metrics import memory_percent
 from .tls import PinnedTCPConnector
@@ -212,7 +213,12 @@ class ControlService:
     @property
     def retroactive_enabled(self) -> bool:
         emb = self.config.embeddings
-        return bool(emb.enabled and emb.backend.lower() == "clip" and emb.retroactive_processing)
+        # "remote" serves the same CLIP ViT-L/14 space, so backfill works there too.
+        return bool(
+            emb.enabled
+            and emb.backend.lower() in ("clip", "remote")
+            and emb.retroactive_processing
+        )
 
     @property
     def _post_vlm_summary(self) -> bool | None:
@@ -240,7 +246,7 @@ class ControlService:
     def get_info(self) -> dict[str, Any]:
         vision_on = self.config.vision.captions_enabled
         emb_on = self.config.embeddings.enabled
-        clip_on = emb_on and self.config.embeddings.backend.lower() == "clip"
+        clip_on = clip_capable(self.config.embeddings)
         flags: dict[str, Any] = {
             "supportAiSummary": {"enabled": vision_on, "version": "v1"},
             "supportRecognizeAnything": {"enabled": emb_on or vision_on, "version": "v1"},
