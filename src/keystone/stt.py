@@ -526,7 +526,7 @@ def _hallucinated_text(text: str, uncertain: bool) -> bool:
     if not words or phrase in {"thanks for watching", "thank you for watching"}:
         return True
     # Both are common at doors too. Keep confident, standalone thanks and farewells.
-    if uncertain and phrase in {"thank you", "bye"}:
+    if uncertain and phrase in {"thank you", "thank you very much", "bye"}:
         return True
     # A whole segment stuck repeating the same word or short phrase.
     return any(
@@ -538,6 +538,15 @@ def _hallucinated_text(text: str, uncertain: bool) -> bool:
 def _compression_ratio(text: str) -> float:
     raw = text.encode("utf-8")
     return len(raw) / max(1, len(zlib.compress(raw)))
+
+
+def _is_repetitive_window(segments: list[SttSegment], uncertain: bool) -> bool:
+    text_all = " ".join(s.text.strip() for s in segments if s.text.strip())
+    if not text_all:
+        return False
+    return _compression_ratio(text_all) > COMPRESSION_RATIO_THRESHOLD or (
+        len(segments) > 1 and _hallucinated_text(text_all, uncertain)
+    )
 
 
 def _log_softmax(x: np.ndarray) -> np.ndarray:
@@ -805,13 +814,9 @@ class WhisperOnnxTranscriber:
                 )
                 uncertain = no_speech_prob > NO_SPEECH_THRESHOLD or avg_logprob < LOGPROB_THRESHOLD
                 window_segments = [s for s in window_segments if not _hallucinated_text(s.text, uncertain)]
-                text_all = " ".join(s.text for s in window_segments)
-                skip = no_speech_prob > NO_SPEECH_THRESHOLD and avg_logprob < LOGPROB_THRESHOLD
-                if text_all and (
-                    _compression_ratio(text_all) > COMPRESSION_RATIO_THRESHOLD
-                    or (len(window_segments) > 1 and _hallucinated_text(text_all, uncertain))
-                ):
-                    skip = True  # repetition loop / hallucination
+                skip = (
+                    no_speech_prob > NO_SPEECH_THRESHOLD and avg_logprob < LOGPROB_THRESHOLD
+                ) or _is_repetitive_window(window_segments, uncertain)
                 if not skip:
                     segments.extend(window_segments)
                 if (
@@ -1078,26 +1083,61 @@ class OpenAICompatibleTranscriber:
         return parse_openai_segments(data, audio.size / SAMPLE_RATE)
 
 
+def _optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
     if not isinstance(data, dict):
         return []
-    out: list[SttSegment] = []
-    for seg in data.get("segments") or []:
-        if not isinstance(seg, dict):
-            continue
-        try:
-            start = float(seg.get("start", 0.0))
-            end = float(seg.get("end", start))
-        except (TypeError, ValueError):
-            continue
-        if float(seg.get("no_speech_prob") or 0.0) > NO_SPEECH_THRESHOLD and float(
-            seg.get("avg_logprob") or 0.0
-        ) < LOGPROB_THRESHOLD:
-            continue
-        out.append(SttSegment(int(round(start * 1000)), int(round(end * 1000)), str(seg.get("text") or "")))
-    if not out and isinstance(data.get("text"), str) and data["text"].strip():
-        out.append(SttSegment(0, int(round(duration_s * 1000)), data["text"]))
-    return out
+    raw_segments = data.get("segments")
+    if isinstance(raw_segments, list) and raw_segments:
+        out: list[SttSegment] = []
+        any_uncertain = False
+        for seg in raw_segments:
+            if not isinstance(seg, dict):
+                continue
+            start = _optional_float(seg.get("start", 0.0))
+            end = _optional_float(seg.get("end", start))
+            if start is None or end is None:
+                continue
+            text = str(seg.get("text") or "")
+            no_speech = _optional_float(seg.get("no_speech_prob")) or 0.0
+            avg_logprob = _optional_float(seg.get("avg_logprob"))
+            comp_ratio = _optional_float(seg.get("compression_ratio"))
+            if no_speech > NO_SPEECH_THRESHOLD and (
+                avg_logprob is not None and avg_logprob < LOGPROB_THRESHOLD
+            ):
+                continue
+            # Phantom overrun: OpenAI-compatible Whisper servers emit an unterminated 30 s window
+            # (end >> duration_s) when hallucinating phrases like "Thank you." on non-speech clips.
+            overrun = duration_s > 0 and end > duration_s + 2.0
+            uncertain = (
+                no_speech > NO_SPEECH_THRESHOLD
+                or (avg_logprob is not None and avg_logprob < LOGPROB_THRESHOLD)
+                or overrun
+            )
+            if comp_ratio is not None and comp_ratio > COMPRESSION_RATIO_THRESHOLD:
+                continue
+            if _hallucinated_text(text, uncertain):
+                continue
+            any_uncertain = any_uncertain or uncertain
+            out.append(SttSegment(int(round(start * 1000)), int(round(end * 1000)), text))
+        return [] if _is_repetitive_window(out, any_uncertain) else out
+    if isinstance(data.get("text"), str) and data["text"].strip():
+        text = data["text"]
+        if (
+            not _hallucinated_text(text, False)
+            and _compression_ratio(text) <= COMPRESSION_RATIO_THRESHOLD
+        ):
+            return [SttSegment(0, int(round(duration_s * 1000)), text)]
+    return []
 
 
 def create_transcriber(

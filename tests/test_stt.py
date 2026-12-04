@@ -531,6 +531,7 @@ def test_onnx_transcript_preserves_trim_offset_and_drops_noise_segments(monkeypa
 
 @pytest.mark.parametrize(("text", "uncertain", "reject"), [
     ("Thanks for watching!", False, True), ("Bye.", True, True), ("Thank you.", True, True),
+    ("Thank you very much.", True, True), ("Thank you very much.", False, False),
     ("Bye.", False, False), ("Thank you.", False, False), ("UPS", True, False),
     ("Hello", True, False), ("Leave it at the gate", True, False),
     ("Thank you for the package.", True, False), ("Go, go!", False, False),
@@ -644,8 +645,60 @@ def test_parse_openai_segments():
     assert [(s.start_ms, s.end_ms, s.text) for s in segs] == [(0, 1250, " hello"), (2500, 3000, " world")]
     # Plain {"text": ...} (response_format=json servers) -> single whole-clip segment
     assert parse_openai_segments({"text": "hi"}, 2.0) == [SttSegment(0, 2000, "hi")]
+    assert parse_openai_segments({"text": "Thanks for watching!"}, 2.0) == []
     assert parse_openai_segments({"text": "  "}, 2.0) == []
     assert parse_openai_segments(["nope"], 2.0) == []
+
+    # Phantom 30 s window overrun hallucination ("Thank you." on a 4.5 s bird clip) must be
+    # dropped AND must NOT fall back to top-level data["text"].
+    phantom = {
+        "text": "Thank you.",
+        "segments": [
+            {
+                "start": 0.59,
+                "end": 30.57,
+                "text": "Thank you.",
+                "avg_logprob": -0.693,
+                "compression_ratio": 0.556,
+                "no_speech_prob": 0.0,
+            }
+        ],
+    }
+    assert parse_openai_segments(phantom, 4.5) == []
+
+    # All segments filtered as no-speech must NOT resurrect via top-level data["text"]
+    all_rejected = {
+        "text": "Leave it here.",
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "Leave it here.", "no_speech_prob": 0.85, "avg_logprob": -1.5}
+        ],
+    }
+    assert parse_openai_segments(all_rejected, 3.0) == []
+
+    # Confident in-bounds "Thank you." at a door is preserved
+    confident_thanks = {
+        "text": "Thank you.",
+        "segments": [
+            {
+                "start": 0.8,
+                "end": 1.6,
+                "text": "Thank you.",
+                "avg_logprob": -0.35,
+                "compression_ratio": 0.556,
+                "no_speech_prob": 0.02,
+            }
+        ],
+    }
+    assert parse_openai_segments(confident_thanks, 4.5) == [SttSegment(800, 1600, "Thank you.")]
+
+    # High compression_ratio / repetition loop is dropped
+    repetitive = {
+        "text": "go go go go go go go go",
+        "segments": [
+            {"start": 0.0, "end": 2.0, "text": "go go go go go go go go", "compression_ratio": 3.1}
+        ],
+    }
+    assert parse_openai_segments(repetitive, 3.0) == []
 
 
 async def test_openai_compatible_backend_posts_wav(tmp_path):
