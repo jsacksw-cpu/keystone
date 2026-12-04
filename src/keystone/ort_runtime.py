@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import weakref
 from collections import deque
 from collections.abc import Callable
@@ -24,7 +26,7 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
-ACCEL_PROVIDERS = ("auto", "cpu", "openvino", "coreml", "cuda", "migraphx")
+ACCEL_PROVIDERS = ("auto", "cpu", "openvino", "coreml", "cuda", "migraphx", "remote")
 OPENVINO_PRECISIONS = ("FP16", "FP32", "ACCURACY")
 COREML_COMPUTE_UNITS = ("CPUAndNeuralEngine", "ALL", "CPUAndGPU", "CPUOnly")
 COREML_MODEL_FORMATS = ("MLProgram", "NeuralNetwork")
@@ -622,6 +624,119 @@ def _migraphx_options(acceleration: AccelerationConfig) -> dict[str, str]:
     return options
 
 
+class RemoteTensorInfo:
+    """Minimal stand-in for onnxruntime.NodeArg (name/shape/type)."""
+
+    def __init__(self, name: str, shape: list[Any], type_: str) -> None:
+        self.name = name
+        self.shape = shape
+        self.type = type_
+
+
+class RemoteOrtSession:
+    """ONNX session backed by a remote inference server (``acceleration.provider: remote``).
+
+    Implements the subset of the onnxruntime.InferenceSession API Keystone uses:
+    ``get_inputs()``, ``get_outputs()`` and ``run(output_names, input_feed)``.
+    Tensors travel as base64 raw bytes + dtype + shape, so numpy arrays
+    round-trip exactly. See ``remote/onnx-server/``.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        base_url: str,
+        *,
+        api_key: str = "",
+        timeout: float = 30.0,
+    ) -> None:
+        self.model_name = model_name
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = float(timeout)
+        self._inputs: list[RemoteTensorInfo] | None = None
+        self._outputs: list[RemoteTensorInfo] | None = None
+        self._lock = threading.Lock()
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _get(self, path: str) -> dict[str, Any]:
+        req = urllib.request.Request(self.base_url + path, headers=self._headers())
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read())
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=json.dumps(payload).encode(),
+            headers=self._headers(),
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read())
+
+    def _ensure_meta(self) -> None:
+        with self._lock:
+            if self._inputs is not None:
+                return
+            data = self._get(f"/models/{self.model_name}")
+            self._inputs = [
+                RemoteTensorInfo(i["name"], i.get("shape") or [], i.get("type") or "")
+                for i in data.get("inputs", [])
+            ]
+            self._outputs = [
+                RemoteTensorInfo(o["name"], o.get("shape") or [], o.get("type") or "")
+                for o in data.get("outputs", [])
+            ]
+
+    def get_inputs(self) -> list[RemoteTensorInfo]:
+        self._ensure_meta()
+        assert self._inputs is not None
+        return self._inputs
+
+    def get_outputs(self) -> list[RemoteTensorInfo]:
+        self._ensure_meta()
+        assert self._outputs is not None
+        return self._outputs
+
+    def get_providers(self) -> list[str]:
+        return ["RemoteExecutionProvider"]
+
+    @staticmethod
+    def _encode(value: Any) -> dict[str, Any]:
+        import numpy as np
+
+        arr = np.ascontiguousarray(np.asarray(value))
+        return {
+            "dtype": str(arr.dtype),
+            "shape": list(arr.shape),
+            "data": base64.b64encode(arr.tobytes()).decode(),
+        }
+
+    @staticmethod
+    def _decode(tensor: dict[str, Any]) -> Any:
+        import numpy as np
+
+        raw = base64.b64decode(tensor["data"])
+        return np.frombuffer(raw, dtype=np.dtype(tensor["dtype"])).reshape(
+            tensor["shape"]
+        ).copy()
+
+    def run(self, output_names: Any, input_feed: dict[str, Any]) -> list[Any]:
+        payload = {
+            "model": self.model_name,
+            "inputs": {k: self._encode(v) for k, v in input_feed.items()},
+        }
+        data = self._post("/run", payload)
+        outs = data.get("outputs") or {}
+        if output_names:
+            return [self._decode(outs[name]) for name in output_names]
+        return [self._decode(v) for v in outs.values()]
+
+
 def create_onnx_session(
     model_path: str | Path,
     *,
@@ -645,6 +760,19 @@ def create_onnx_session(
     )
     if tag in getattr(acceleration, "cpu_models", ()):
         provider_mode = "cpu"
+    if provider_mode == "remote":
+        base_url = (getattr(acceleration, "remote_base_url", "") or "").strip()
+        if not base_url:
+            raise ValueError(
+                "acceleration.remote_base_url is required when acceleration.provider is 'remote'"
+            )
+        session = RemoteOrtSession(
+            Path(path_str).name,
+            base_url,
+            api_key=getattr(acceleration, "remote_api_key", "") or "",
+            timeout=float(getattr(acceleration, "remote_timeout_seconds", 30.0) or 30.0),
+        )
+        return session, "RemoteExecutionProvider"
     device = (
         (getattr(acceleration, "openvino_device", "AUTO:GPU,CPU") or "AUTO:GPU,CPU").strip()
         if acceleration is not None

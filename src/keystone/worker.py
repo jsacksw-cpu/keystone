@@ -4600,7 +4600,7 @@ class WorkerService:
         if (
             not self.config.embeddings.enabled
             or not self.config.embeddings.reverification
-            or self.config.embeddings.backend.lower() != "clip"
+            or not clip_capable(self.config.embeddings)
         ):
             raise RuntimeError("Reverification is disabled or requires CLIP embeddings")
         started = time.monotonic()

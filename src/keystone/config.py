@@ -143,8 +143,12 @@ class VisionConfig:
 class AccelerationConfig:
     """Hardware acceleration for ONNX inference and AI Port video decode."""
 
-    provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda" | "migraphx"
+    provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda" | "migraphx" | "remote"
     cpu_models: list[str] = field(default_factory=list)  # Per-model overrides by inference label
+    # provider "remote": run every ONNX model on a remote inference server (see remote/onnx-server/).
+    remote_base_url: str = ""  # e.g. http://192.168.1.21:8093
+    remote_api_key: str = field(default="", repr=False)
+    remote_timeout_seconds: float = 30.0
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
