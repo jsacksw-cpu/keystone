@@ -3408,6 +3408,40 @@ class WorkerService:
             LOG.warning("Wildlife classification unavailable: %s", _format_exc(exc))
             return None
 
+    def _build_subject_crops(
+        self,
+        body: dict[str, Any],
+        clip_start: int,
+        clip_end: int,
+        frame_cache: dict[int, bytes],
+    ) -> list[tuple[bytes, tuple[float, float, float, float]]]:
+        """One (frame, region) close-up per person tracker for the VLM.
+
+        Picks each tracker's highest-confidence person ROI in the clip window and pairs it
+        with the nearest already-decoded frame. The VLM crops + upscales these so fine
+        attributes (headwear, clothing) are read at ~crop_target_side px instead of the
+        ~100px a person occupies in a full frame shrunk to max_image_side.
+        """
+        if not self.config.vision.crop_subjects or not frame_cache:
+            return []
+        best: dict[int, tuple[float, int, tuple[float, float, float, float]]] = {}
+        for source in ("thumbnailMeta", "roiMeta", "personMeta"):
+            for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
+                if (kind or "").lower() != "person" or not (clip_start <= ts <= clip_end):
+                    continue
+                prev = best.get(tracker)
+                if prev is None or conf > prev[0]:
+                    best[tracker] = (conf, ts, _pad_xywh_1000(coord))
+        if not best:
+            return []
+        frame_ts = sorted(frame_cache)
+        ranked: list[tuple[float, tuple[bytes, tuple[float, float, float, float]]]] = []
+        for conf, ts, region in best.values():
+            near = min(frame_ts, key=lambda t: abs(t - ts))
+            ranked.append((conf, (frame_cache[near], region)))
+        ranked.sort(key=lambda item: -item[0])
+        return [pair for _conf, pair in ranked[: max(1, self.config.vision.max_subject_crops)]]
+
     async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
         started = time.monotonic()
         body = job.payload
@@ -3707,6 +3741,9 @@ class WorkerService:
                     hint=hint,
                     people=[i.prompt_label() for i in identities],
                     focus_objects=trigger_objects,
+                    subject_crops=self._build_subject_crops(
+                        body, clip_start, clip_end, frame_cache
+                    ),
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 # Drop tentative (low-CLIP cross-view) propagated identities unless the VLM

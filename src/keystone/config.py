@@ -111,6 +111,9 @@ class VisionConfig:
     max_image_side: int = 960
     max_frames: int = 3
     frame_layout: str = "separate"  # "separate" | "strip" | "hybrid"
+    crop_subjects: bool = True  # append upscaled person-ROI crops to the VLM frames
+    crop_target_side: int = 448  # upscale subject crops to ~this many px on the long side
+    max_subject_crops: int = 2  # cap crops per event to bound token cost
     max_concurrency: int = 1
     process_past_deadline: bool = True
     custom_prompt: str = ""

@@ -316,7 +316,7 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
     from keystone.config import CameraContextConfig, Config, load_config
     from keystone.control import DeviceStateStore
     from keystone.notifier import EventNotifier
-    from keystone.worker import WorkerService
+    from keystone.worker import WorkerService as WorkerService
 
     cfg_file = tmp_path / "cameras.yaml"
     cfg_file.write_text(
@@ -447,7 +447,7 @@ async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
     from keystone.config import Config
     from keystone.control import DeviceStateStore
     from keystone.notifier import EventNotifier
-    from keystone.worker import WorkerService, resolve_caption_moments
+    from keystone.worker import WorkerService as WorkerService, resolve_caption_moments
 
     # Short 11.7s AI Port clip: Protect keyMoment landed at leave tail (+9s), real person at +5s
     moments, window = resolve_caption_moments(
@@ -573,7 +573,7 @@ async def test_reverify_pads_zero_width_window_and_matches_protect_schema(tmp_pa
     from keystone.config import Config
     from keystone.control import DeviceStateStore
     from keystone.notifier import EventNotifier
-    from keystone.worker import WorkerService, _job_camera_event, _QueuedJob
+    from keystone.worker import WorkerService as WorkerService, _job_camera_event, _QueuedJob
 
     cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
     cfg.controller.host = "192.168.1.1"
@@ -691,7 +691,7 @@ async def test_describe_image_budget_and_exception_formatting(tmp_path):
     from keystone.config import Config
     from keystone.control import DeviceStateStore
     from keystone.notifier import EventNotifier
-    from keystone.worker import WorkerService, _format_exc
+    from keystone.worker import WorkerService as WorkerService, _format_exc
 
     assert _format_exc(TimeoutError()) == "TimeoutError"
     assert _format_exc(RuntimeError("boom")) == "RuntimeError: boom"
@@ -782,3 +782,75 @@ def test_trigger_object_focus_prompt_and_face_reject_reasons():
     assert res.quality_faces == 0
     assert res.rejected_reasons == {"blurry": 1, "low_score": 1, "profile": 1, "small": 2}
     assert res.to_dict()["rejectedReasons"] == {"blurry": 1, "low_score": 1, "profile": 1, "small": 2}
+
+
+def test_crop_subject_crops_and_upscales_region():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from keystone.vlm import crop_subject
+
+    buf = BytesIO()
+    Image.new("RGB", (100, 200), (10, 20, 30)).save(buf, format="JPEG")
+    out = crop_subject(buf.getvalue(), (0.25, 0.25, 0.75, 0.75), target_side=448)
+    img = Image.open(BytesIO(out))
+    assert img.format == "JPEG"
+    # 100x200 frame, middle-half crop -> 50x100 -> upscaled long side 448, aspect kept
+    assert img.size == (224, 448)
+
+
+def test_build_subject_crops_best_conf_per_tracker(tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from keystone.config import Config
+    from keystone.worker import WorkerService as Worker
+
+    w = Worker.__new__(Worker)
+    w.config = Config(state_dir=tmp_path / "state")
+
+    buf = BytesIO()
+    Image.new("RGB", (64, 64), (255, 0, 0)).save(buf, format="JPEG")
+    frame = buf.getvalue()
+    body = {
+        "thumbnailMeta": [
+            {"ts": 1000, "roi": [{"coord": [100, 100, 200, 400], "trackerId": 1, "objectType": "person", "confidence": 0.5}]},
+            {"ts": 1000, "roi": [{"coord": [100, 100, 200, 400], "trackerId": 1, "objectType": "person", "confidence": 0.9}]},
+            {"ts": 1500, "roi": [{"coord": [500, 100, 200, 400], "trackerId": 2, "objectType": "person", "confidence": 0.7}]},
+            {"ts": 1000, "roi": [{"coord": [800, 100, 150, 400], "trackerId": 3, "objectType": "vehicle", "confidence": 0.99}]},
+        ]
+    }
+    crops = w._build_subject_crops(body, 0, 2000, {1000: frame, 1500: frame})
+    assert len(crops) == 2  # one per person tracker; the vehicle ROI is dropped
+    # Highest-confidence tracker comes first. _pad_xywh_1000 adds 10% of w and of h.
+    assert crops[0][1] == pytest.approx((0.08, 0.06, 0.32, 0.54), abs=0.001)
+
+
+@pytest.mark.asyncio
+async def test_vision_describe_appends_subject_crops(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from keystone.config import VisionConfig
+
+    buf = BytesIO()
+    Image.new("RGB", (64, 36), (255, 255, 255)).save(buf, format="JPEG")
+    jpeg = buf.getvalue()
+    captured: dict[str, object] = {}
+
+    async def fake_ollama(self, system_prompt, user_prompt, b64_images, *, schema=None, max_tokens=None):
+        captured["num_images"] = len(b64_images)
+        captured["user_prompt"] = user_prompt
+        return '{"description": "Person in a red cap.", "tags": ["red cap"]}'
+
+    monkeypatch.setattr(VisionClient, "_call_ollama", fake_ollama)
+    client = VisionClient(VisionConfig(max_frames=2, max_image_side=960))
+    res = await client.describe(
+        [jpeg, jpeg], subject_crops=[(jpeg, (0.25, 0.25, 0.75, 0.75))]
+    )
+    assert captured["num_images"] == 3  # two scene frames + one crop
+    assert "close-up crops" in str(captured["user_prompt"])
+    assert res.description == "Person in a red cap."

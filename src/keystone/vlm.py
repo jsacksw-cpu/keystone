@@ -165,6 +165,40 @@ def prepare_image_jpeg(image_bytes: bytes, max_side: int = 960, quality: int = 8
         return out.getvalue()
 
 
+def crop_subject(
+    image_bytes: bytes,
+    region: tuple[float, float, float, float],
+    target_side: int = 448,
+    quality: int = 85,
+) -> bytes:
+    """Crop a normalized [x1, y1, x2, y2] region and upscale its long side to ~target_side.
+
+    Subject crops are the whole point: a person 210px tall in a 1080p frame is ~105px
+    once the frame is shrunk to 960 for the VLM. Sending the ROI crop upscaled to ~448px
+    gives the model 4x more pixels on exactly the details (headwear, clothing) that
+    search queries name. Never downscales — small crops only ever grow.
+    """
+    with Image.open(BytesIO(image_bytes)) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        left = max(0, min(w - 1, int(region[0] * w)))
+        top = max(0, min(h - 1, int(region[1] * h)))
+        right = max(left + 1, min(w, round(region[2] * w)))
+        bottom = max(top + 1, min(h, round(region[3] * h)))
+        rgb = rgb.crop((left, top, right, bottom))
+        cw, ch = rgb.size
+        long_side = max(cw, ch)
+        if 0 < long_side < target_side:
+            scale = target_side / long_side
+            rgb = rgb.resize(
+                (max(1, round(cw * scale)), max(1, round(ch * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        out = BytesIO()
+        rgb.save(out, format="JPEG", quality=quality)
+        return out.getvalue()
+
+
 def _badge_font(tile_w: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
     size = max(11, min(22, tile_w // 22))
     try:
@@ -479,11 +513,15 @@ class VisionClient:
         summary_only: bool = False,
         people: list[str] | None = None,
         focus_objects: list[str] | None = None,
+        subject_crops: list[tuple[bytes, tuple[float, float, float, float]]] | None = None,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
         ``people`` lists verified identities (e.g. "Alex (identified by face recognition)");
         when empty the model is told nothing about names and must describe people generically.
+        ``subject_crops`` are (frame_bytes, normalized_region) pairs appended after the scene
+        frames as upscaled close-ups, so fine attributes (headwear, clothing) are read at
+        usable resolution.
         """
         if not self.enabled:
             raise RuntimeError("Vision provider is disabled")
@@ -569,6 +607,19 @@ class VisionClient:
                         )
                 else:
                     user_prompt = "Analyze this security camera event and return the JSON object."
+
+            crop_images = [
+                crop_subject(frame, region, target_side=self.config.crop_target_side)
+                for frame, region in (subject_crops or [])
+            ]
+            if crop_images:
+                prepared.extend(crop_images)
+                user_prompt += (
+                    f"\nThe final {len(crop_images)} image(s) are close-up crops of the detected "
+                    "person(s) taken from the frames above. Read fine details (headwear kind and "
+                    "color, clothing, held items) from the crops; use the full frames only for "
+                    "scene context and movement."
+                )
         b64_images = [base64.b64encode(img).decode("ascii") for img in prepared]
         people_line = build_people_line(people)
         if people_line:
