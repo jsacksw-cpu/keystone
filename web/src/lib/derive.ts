@@ -727,7 +727,7 @@ export function deriveServices(
                   label: "Protect AI Summary off",
                   tone: "neutral" as const,
                   title: legacyProtect
-                    ? "Protect sent postVLM=false (AI Summary is off in Protect → Settings → Intelligence). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them, or enable AI Summary in Protect."
+                    ? "Protect sent postVLM=false (AI Summary is off). On Protect 7.3, AI Summary is per-camera: open the camera's side panel and enable NeXT AI Summary (it requires Computer Vision Enhancement on that camera). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them."
                     : "Protect sent postVLM=false (AI Summary is off under Settings → Intelligence → Basic Understanding). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them, or toggle Basic Understanding Off then On and click Apply Changes.",
                 },
               ]
@@ -900,7 +900,7 @@ export function deriveServices(
       ? {
           noticeLabel: "Disabled in UniFi Protect",
           notice: legacyProtect
-            ? "Protect is not sending Speech-to-Text jobs. Enable Speech-to-Text under Protect → Settings → Intelligence."
+            ? "Protect is not sending Speech-to-Text jobs. On Protect 7.3, Speech to Text is per-camera in the camera's side panel, and the camera needs smart audio detection (Speech) enabled first. Protect reports enableSTT=false to the AI Key."
             : "Protect is not sending Speech-to-Text jobs. In Protect → Settings → Intelligence → Basic Understanding, toggle it Off then On and click Apply Changes (or choose Selected Only to enable Speech to Text per camera).",
         }
       : {}),

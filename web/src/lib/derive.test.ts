@@ -352,10 +352,10 @@ describe("services", () => {
       control: { ...sttOff.control, protectVersion: "7.3.74" },
     }
     const legacySpeech = service("stt", legacyOff)
-    expect(legacySpeech.notice).toContain("Settings → Intelligence")
+    expect(legacySpeech.notice).toContain("side panel")
     expect(legacySpeech.notice).not.toContain("Basic Understanding")
     const legacyChip = service("vision", legacyOff).chips.find((c) => c.label === "Protect AI Summary off")
-    expect(legacyChip?.title).toContain("Settings → Intelligence")
+    expect(legacyChip?.title).toContain("side panel")
     expect(legacyChip?.title).not.toContain("Basic Understanding")
   })
 
