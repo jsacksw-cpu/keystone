@@ -108,8 +108,9 @@ def test_compact_prompt_rules_and_schema_compatibility():
     assert "Model Y" not in DEFAULT_SYSTEM_PROMPT
     assert "compact single-line JSON" in DEFAULT_SYSTEM_PROMPT
     assert "omit empty keys" in DEFAULT_SYSTEM_PROMPT.lower()
-    # Tighter than original (2042 chars / 308 words -> ~34% fewer chars, ~40% fewer words)
-    assert len(DEFAULT_SYSTEM_PROMPT) < 1450
+    # Tighter than original (2042 chars / 308 words -> ~34% fewer chars, ~40% fewer words).
+    # Budget raised 1450 -> 1500 for the explicit headwear rule (search-quality fix 64c7172).
+    assert len(DEFAULT_SYSTEM_PROMPT) < 1500
     assert len(DEFAULT_SYSTEM_PROMPT.split()) < 215
 
     # All 6 attributes remain optional in _JSON_SCHEMA (none required)
