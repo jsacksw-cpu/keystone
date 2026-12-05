@@ -124,6 +124,25 @@ def test_ram_tags_red_tesla_mapping():
     assert "red" in matched_flat
     assert "tesla" in matched_flat
     assert RamTagVocabulary.infer_object_types("red tesla today") == ["vehicle"]
+
+
+def test_ram_tags_hat_cap_synonyms():
+    """The vision model says 'cap'; people search 'hat'. Both must resolve."""
+    vocab = RamTagVocabulary()
+
+    assert "red hat" in vocab.tags and "red cap" in vocab.tags
+    assert vocab.resolve_single("red hat") == ["red hat", "red cap"]
+    assert vocab.resolve_single("red cap") == ["red cap", "red hat"]
+    assert vocab.resolve_single("pink hat") == ["pink hat", "pink cap"]
+    assert vocab.resolve_single("hat") == ["hat", "cap"]
+    assert vocab.resolve_single("cap") == ["cap", "hat"]
+
+    # A beanie is a hat; it is not itself a Protect ramTag.
+    assert vocab.resolve_single("beanie") == ["hat", "cap"]
+
+    # Non-hat phrases gain no hat/cap variants.
+    assert "hat" not in vocab.resolve_single("maroon shirt")
+    assert "cap" not in vocab.resolve_single("maroon shirt")
     # Carrier / delivery brand names can match trucks, drivers, or packages — do not restrict to package-only
     assert RamTagVocabulary.infer_object_types("USPS") == []
     assert RamTagVocabulary.infer_object_types("ups") == []

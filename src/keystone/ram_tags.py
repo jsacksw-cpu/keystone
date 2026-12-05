@@ -40,6 +40,9 @@ _CANONICAL_NORMALIZATIONS: dict[str, list[str]] = {
     "boy": ["boy", "person"],
     "girl": ["girl", "person"],
     "hoodie": ["hoodie", "sweatshirt"],
+    "beanie": ["hat", "cap"],
+    "toque": ["hat", "cap"],
+    "tuque": ["hat", "cap"],
     "sneakers": ["shoe"],
     "backpack": ["backpack", "bag"],
     "handbag": ["handbag", "bag"],
@@ -83,6 +86,18 @@ _STOPWORDS = frozenset({
 })
 
 
+_HAT_CAP_WORDS = ("hat", "cap")
+
+
+def _hat_cap_variants(phrase: str) -> list[str]:
+    """Swap a trailing hat/cap word: 'red hat' -> ['red cap'], 'cap' -> ['hat']."""
+    tokens = phrase.split()
+    if not tokens or tokens[-1] not in _HAT_CAP_WORDS:
+        return []
+    other = "cap" if tokens[-1] == "hat" else "hat"
+    return [" ".join(tokens[:-1] + [other])]
+
+
 class RamTagVocabulary:
     """Canonical Protect ramTags matcher (5,375 enabled tags)."""
 
@@ -110,6 +125,11 @@ class RamTagVocabulary:
         for syn in _CANONICAL_NORMALIZATIONS.get(cleaned, []):
             if syn in self.tags and syn not in found:
                 found.append(syn)
+        # "red hat" and "red cap" are separate Protect ramTags; the vision model
+        # says "cap" while people search "hat". Emit both so either phrasing hits.
+        for variant in _hat_cap_variants(cleaned):
+            if variant in self.tags and variant not in found:
+                found.append(variant)
         if found:
             return found
 
