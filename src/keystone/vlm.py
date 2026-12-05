@@ -49,7 +49,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "Use layout hints for direction and related sightings to carry over details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
     "State only clearly visible details — vehicles: color, brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (no guessed models); "
-    "people: clothing, accessories, action; animals: species, color.\n"
+    "people: clothing, accessories, action (for headwear always state kind and color: cap/hat/beanie/hood/helmet, or \"no headwear\"); animals: species, color.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
     '"subjects":["person"|"vehicle"|"animal"|"package"],'
